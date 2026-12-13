@@ -184,17 +184,21 @@
       const k = e.key.toLowerCase();
       if (k === 'a') safeClick(easyApplyBtn()); else if (k === 'f') runStep('manual'); else if (k === 'n') safeClick(nextBtn()); else if (k === 'w') send({ type: 'closeTab' });
     });
-    // watch the dialog: fill whenever a step renders; detect submission
-    let t = null, hadDialog = false;
+  }
+
+  // Watch for the Easy Apply dialog on EVERY LinkedIn page, not just /jobs/view/: LinkedIn now opens the
+  // application in place on the search-results page (right-hand job pane), and navigates between pages without reloads.
+  if (!/naukri\.com$/.test(location.hostname)) {
+    let t = null;
     new MutationObserver(records => {
       if (records.every(r => panel.contains(r.target))) return; // ignore our own panel updates
       const d = dialog();
       mountPanel(d); // a modal <dialog> swallows clicks outside itself, so the panel lives inside it while open
-      if (d) { hadDialog = true; clearTimeout(t); t = setTimeout(() => { const s = stepKey(d); if (s !== lastSig || pending.length === 0) runStep('auto'); }, 700); }
-      else if (hadDialog) { hadDialog = false; }
+      if (d) { clearTimeout(t); t = setTimeout(() => { const s = stepKey(d); if (s !== lastSig || pending.length === 0) runStep('auto'); }, 700); }
       // the "Application sent" confirmation is itself a dialog (without inputs), so look at every dialog on the page
       const anyDialog = [...document.querySelectorAll('dialog, div[role="dialog"]')].map(x => x.innerText || '').join(' ');
-      if (/application (was )?sent|application submitted/i.test(anyDialog) && !S.applied[id]) markApplied();
+      const id = jobId();
+      if (id && /application (was )?sent|application submitted/i.test(anyDialog) && !S.applied[id]) markApplied();
     }).observe(document.body, { childList: true, subtree: true });
   }
 
@@ -228,6 +232,7 @@
   if (site === 'naukri' ? listJobs().length > 0 : isSearch()) {
     const badge = el => { if (el.querySelector('.ea-badge')) return; const b = document.createElement('span'); b.className = 'ea-badge'; b.textContent = '✓ opened'; el.insertBefore(b, el.firstChild); };
     const refresh = () => {
+      if (dialog()) return;   // an application is open in this tab: keep its fill status on screen
       const jobs = listJobs(); const rem = remaining();
       jobs.forEach(j => { if (S.opened[j.id] || S.applied[j.id]) badge(j.el); });
       const applied = jobs.filter(j => j.applied || S.applied[j.id]).length, ext = jobs.filter(j => !j.easy).length;
