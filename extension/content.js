@@ -18,7 +18,9 @@
   const F = window.EAFiller;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   // HARD RULE: nothing this helper clicks may be a submit control. Submitting is always the user's own click.
-  const isSubmitLike = el => el && /submit|send application|apply now/i.test(((el.getAttribute && el.getAttribute('aria-label')) || '') + ' ' + (el.innerText || '') + ' ' + ((el.getAttribute && el.getAttribute('type')) || ''));
+  // Judge by what the button SAYS, not its type attribute: LinkedIn's "Next"/"Review" buttons can be type="submit"
+  // (each step is a <form>), and refusing those is what stopped the helper from advancing.
+  const isSubmitLike = el => el && /submit|send application|apply now/i.test(((el.getAttribute && el.getAttribute('aria-label')) || '') + ' ' + (el.innerText || ''));
   const safeClick = el => { if (!el) return false; if (isSubmitLike(el)) { console.warn('[EA] refused to click submit-like control', el); return false; } el.click(); return true; };
   window.EAFiller.safeClick = safeClick;
   const store = {
@@ -50,7 +52,10 @@
   document.documentElement.appendChild(panel);
   const mountPanel = d => {
     // keep the panel inside the modal (so it stays clickable) but never inside LinkedIn's <form>
-    let host = d ? (d.closest('dialog') || d) : document.documentElement;
+    // Only a native modal <dialog> (top layer) needs the panel inside it. A div[role=dialog] is often transformed or
+    // overflow-clipped, which hides a position:fixed panel inside it, so the panel stays at the page root there.
+    const modal = d && d.closest('dialog');
+    let host = modal && modal.matches(':modal') ? modal : document.documentElement;
     if (host.closest && host.closest('form')) host = document.documentElement;
     if (panel.parentElement !== host) host.appendChild(panel);
   };
@@ -91,9 +96,22 @@
 
   // ---------- job page ----------
   const vis = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-  const dialog = () => [...document.querySelectorAll('dialog[open], dialog, div[role="dialog"]')]
-    .filter(d => vis(d) && (d.querySelector('input, select, textarea') || [...d.querySelectorAll('button')].some(b => /^(next|review|submit application|back)$/i.test((b.innerText || '').trim()))))
-    .pop();
+  // The Easy Apply dialog is the one with LinkedIn's step buttons (Next / Review / Submit). Prefer it over any other
+  // visible dialog (messaging, carousels, prompts) so we never fill or click inside the wrong one.
+  const NAV_RE = /^(next|review|submit application|back|continue to next step|review your application)\b/i;
+  const hasNav = d => [...d.querySelectorAll('button')].some(b => NAV_RE.test((b.innerText || '').trim()) || NAV_RE.test((b.getAttribute('aria-label') || '').trim()));
+  const dialog = () => {
+    const ds = [...document.querySelectorAll('dialog[open], dialog, div[role="dialog"]')].filter(d => vis(d) && !panel.contains(d));
+    return ds.filter(hasNav).pop() || ds.filter(d => d.querySelector('input, select, textarea')).pop();
+  };
+  // Some LinkedIn builds react to pointer/mouse events rather than a bare el.click(): send the full sequence a real click makes.
+  const pointerClick = el => {
+    if (!el || isSubmitLike(el)) return false;
+    const r = el.getBoundingClientRect(), o = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2 };
+    for (const [T, type] of [[PointerEvent, 'pointerover'], [PointerEvent, 'pointerdown'], [MouseEvent, 'mousedown'], [PointerEvent, 'pointerup'], [MouseEvent, 'mouseup'], [MouseEvent, 'click']])
+      el.dispatchEvent(new T(type, { ...o, pointerId: 1, isPrimary: true }));
+    return true;
+  };
   const stepKey = d => F.signature(d) + '|' + ((d.innerText || '').match(/\d+\s*\/\s*\d+ pages?/) || [''])[0];
   const footerBtn = re => [...(dialog() || document).querySelectorAll('button')].filter(b => !panel.contains(b))
     .find(b => re.test((b.getAttribute('aria-label') || '').trim()) || re.test((b.innerText || '').trim()));
@@ -111,14 +129,33 @@
     renderUnknown();
     const sub = submitBtn();
     if (sub) { status(`Filled ${r.filled}. Review page: check it, then click LinkedIn's Submit yourself.`); return; }
-    if (pending.length) { status(`Filled ${r.filled}. ${pending.length} question(s) need you ↓ then "Save & Next".`); return; }
-    status(`Filled ${r.filled} field(s) on this step.`);
-    if (S.settings.autoNext !== false && sig !== autoClickedFor) {
-      autoClickedFor = sig; await sleep(700);
-      if (sig === lastSig && reason === 'auto') { status('Step did not advance. Check the form for an error, fix it, then click Next.'); return; }
-      lastSig = sig; const n = nextBtn(); if (n) safeClick(n);
+    const blocking = pending.filter(u => u.required);
+    if (blocking.length) { status(`Filled ${r.filled}. ${blocking.length} required question(s) need you ↓ then "Save & Next".`); return; }
+    status(`Filled ${r.filled} field(s) on this step.` + (pending.length ? ` ${pending.length} optional left blank.` : ''));
+    if (S.settings.autoNext === false) { status(`Filled ${r.filled}. Auto-Next is off in options: click Next yourself.`); return; }
+    if (sig === autoClickedFor && reason === 'auto') return;   // already clicked Next for this exact step
+    autoClickedFor = sig; await sleep(700);
+    if (sig === lastSig && reason === 'auto') { status('Step did not advance. Check the form for an error, fix it, then click Next.'); return; }
+    lastSig = sig;
+    const n = nextBtn();
+    if (!n) { status('Filled the step but could not find the Next button. Click Next yourself.'); console.warn('[EA] no Next button in', d); return; }
+    const label = (n.innerText || n.getAttribute('aria-label') || '').trim();
+    if (!safeClick(n)) { status('Next button was refused by the submit guard. Click Next yourself.'); return; }
+    console.log('[EA] clicked', label, n);
+    status(`Filled ${r.filled}. Clicked "${label}"…`);
+    // If LinkedIn ignored the plain click, the same step is still on screen: retry once with real pointer events.
+    await sleep(1500);
+    const d2 = dialog();
+    if (d2 && stepKey(d2) === sig && !fieldErrors(d2)) {
+      const n2 = nextBtn();
+      console.warn('[EA] step did not change after click(); retrying with pointer events', n2);
+      if (pointerClick(n2)) status(`Filled ${r.filled}. Retried "${label}" with a real mouse click…`);
+      await sleep(1500);
+      const d3 = dialog();
+      if (d3 && stepKey(d3) === sig) status(`LinkedIn did not move past this step after clicking "${label}" twice. Click Next yourself, and tell me what the panel says.`);
     }
   }
+  const fieldErrors = d => [...d.querySelectorAll('[id^="error-message-"], [role="alert"], .artdeco-inline-feedback--error')].some(n => vis(n) && (n.innerText || '').trim());
   function renderUnknown() {
     const box = $('ea-unknown'); box.replaceChildren();
     pending.forEach((u, i) => {

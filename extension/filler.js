@@ -76,7 +76,8 @@ window.EAFiller = (() => {
     const out = []; const seen = new Set();
     for (const el of root.querySelectorAll('input, select, textarea')) {
       const type = (el.getAttribute('type') || el.tagName).toLowerCase();
-      if (['hidden', 'submit', 'button', 'file'].includes(type)) continue;
+      if (['hidden', 'submit', 'button', 'file', 'search'].includes(type)) continue;
+      if (el.getAttribute('role') === 'searchbox') continue;
       if (!vis(el) && type !== 'radio') continue;
       const e = { el, type, tag: el.tagName.toLowerCase() };
       if (type === 'radio') {
@@ -105,7 +106,12 @@ window.EAFiller = (() => {
         e.numeric = type === 'number' || el.getAttribute('inputmode') === 'numeric';
         e.error = fieldError(el);
       }
+      // required = LinkedIn marks it (attribute, aria, or the "*" in the label). Only required unknowns block auto-Next.
+      const fsReq = el.closest('fieldset');
+      e.required = !!(el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(e.question || '')
+        || (fsReq && (fsReq.getAttribute('aria-required') === 'true' || /\*/.test(textOf(fsReq.querySelector('legend'))))));
       e.question = clean(e.question);
+      if (/^search\b/i.test(e.question)) continue;   // search/filter boxes inside the dialog are not application questions
       if (GENERIC.test(e.question)) { const c = contextFor(root, el); if (c) e.question = `${c} ${e.question}`; }
       out.push(e);
     }
@@ -186,13 +192,13 @@ window.EAFiller = (() => {
           const err = fieldError(e.el);
           if (err && digitsOf(answer) && digitsOf(answer) !== answer) { await apply(e, digitsOf(answer)); await sleep(350); }
           const still = fieldError(e.el);
-          if (still) { res.unknown.push({ question: e.question, entry: e, options: null, numeric: true, label: `${e.question} — LinkedIn says "${still}"` }); continue; }
+          if (still) { res.unknown.push({ question: e.question, entry: e, options: null, numeric: true, required: true, label: `${e.question} — LinkedIn says "${still}"` }); continue; }
         }
         res.filled++; await sleep(150); continue;
       }
       const dup = res.unknown.filter(u => u.question === e.question).length;
       const label = (dup ? `${e.question} (${dup + 1})` : e.question) + (e.error ? ` — LinkedIn says "${e.error}"` : '');
-      res.unknown.push({ question: e.question, entry: e, options: e.options ? e.options.filter(o => o && !/^select|^choose/i.test(o)) : null, numeric: !!e.numeric || rejected, label });
+      res.unknown.push({ question: e.question, entry: e, options: e.options ? e.options.filter(o => o && !/^select|^choose/i.test(o)) : null, numeric: !!e.numeric || rejected, required: e.required || !!e.error, label });
     }
     return res;
   }
